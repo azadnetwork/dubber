@@ -3309,7 +3309,7 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <h4 className="text-xs font-bold text-cyan-400 flex items-center gap-1.5">
                     <span>۱. مرحله استخراج زیرنویس و دیالوگ‌ها</span>
-                    <span className="text-[10px] text-slate-500 font-mono">(gemini-3.7-flash / gemini-3.6-flash)</span>
+                    <span className="text-[10px] text-slate-500 font-mono">(gemini-4-hydrogen / gemini-3.8-flash / gemini-3.5-flash-lite / gemini-3.1-flash-lite)</span>
                   </h4>
                   <span className="text-[10px] text-slate-400 font-mono">{transcribeLogs.length} خط</span>
                 </div>
@@ -3327,7 +3327,7 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <h4 className="text-xs font-bold text-indigo-400 flex items-center gap-1.5">
                     <span>۲. مرحله ترجمه موازی با ۳ کارگر</span>
-                    <span className="text-[10px] text-slate-500 font-mono">(gemini-3.5-flash-lite / gemini-3.1-flash-lite)</span>
+                    <span className="text-[10px] text-slate-500 font-mono">(gemini-4-hydrogen / gemini-3.8-flash / gemini-3.5-flash-lite / gemini-3.1-flash-lite)</span>
                   </h4>
                   <span className="text-[10px] text-slate-400 font-mono">{translationLogs.length} خط</span>
                 </div>
