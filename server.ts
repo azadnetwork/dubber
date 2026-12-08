@@ -195,14 +195,58 @@ class RateLimiter {
   }
 }
 
-// 5 RPM rate limiter for subtitle extraction with gemini-3.7-flash
-const transcribeRateLimiter = new RateLimiter(5);
+// ===== Model priority lists (single place to update model names) =====
+// Text models: used for subtitle extraction (audio -> SRT) and for translation.
+// Each model is tried ONCE per round; if it fails/busy, the next one starts.
+// If none works, the whole list is tried again (up to MODEL_ROUNDS rounds).
+const TEXT_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+];
 
-// 15 RPM rate limiter for translation models (gemini-3.5-flash-lite, gemini-3.1-flash-lite)
+// Live voice models for dubbing speech generation (same one-try-per-round rule).
+const LIVE_TTS_MODELS = [
+  "gemini-4-live",
+  "gemini-3.8-live",
+  "gemini-3.1-flash-live-preview",
+];
+
+// Last-resort standard TTS model if every live model fails for a segment.
+const FALLBACK_TTS_MODEL = "gemini-3.1-flash-tts-preview";
+
+const MODEL_ROUNDS = 3;
+const ROUND_PAUSE_MS = 4000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
+
+// gemini-4-hydrogen thinks at HIGH by default (slow). Transcription and translation
+// do not need deep reasoning, so use LOW there. Other models keep their defaults.
+function getTextModelConfig(model: string): any {
+  if (model === "gemini-4-hydrogen") {
+    return { thinkingConfig: { thinkingLevel: "LOW" } };
+  }
+  return undefined;
+}
+
+// Remove markdown code fences (```srt ... ```) that some models wrap around SRT output
+function stripCodeFences(text: string): string {
+  return (text || "").replace(/```[a-zA-Z]*[ \t]*\r?\n?/g, "").trim();
+}
+
+// 15 RPM rate limiter shared by all translation workers
 const translationRateLimiter = new RateLimiter(15);
-
-// Dedicated subtitle extraction function using alternating gemini-3.7-flash and gemini-3.6-flash (5 RPM managed per request)
-let transcribeModelRotationIndex = 0;
 
 // Helper to detect silences in audio via ffmpeg silencedetect filter
 async function detectAudioSilences(filePath: string, minDurationSec = 0.4, noiseDb = -30): Promise<Array<{ start: number; end: number; mid: number }>> {
@@ -310,7 +354,7 @@ async function splitAudioAtSilencePoints(audioPath: string, totalDurationMs: num
   return chunks;
 }
 
-// Transcribe an audio slice using gemini-3.7-flash and gemini-3.6-flash in rotation
+// Transcribe an audio slice: each model once per round, next model on failure, up to 3 rounds
 async function transcribeSingleAudioSlice(
   audioBase64: string,
   mimeType: string = "audio/mp3",
@@ -328,73 +372,53 @@ async function transcribeSingleAudioSlice(
     text: "Analyze this audio file and transcribe all the spoken text into standard SubRip Subtitle (SRT) format. CRITICAL: You MUST break the transcribed text into short, readable, individual subtitle segments with highly accurate start and end timestamps (HH:MM:SS,mmm). Each segment should represent a single short sentence or phrase, lasting at most 4 to 5 seconds (maximum 6 to 10 words per segment). Do NOT output a single large block of text or giant paragraphs with one timestamp. Start segment indices from 1. Return ONLY the raw SRT text, no markdown block wrappers (like ```srt), no conversational introductory or explanatory remarks. If the speech content is dense, make sure to transcribe as much as you can up to the end of the audio.",
   };
 
-  // User requirement: Alternating requests between gemini-3.7-flash and gemini-3.6-flash for speed and reliability
-  const modelList = [
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-  ];
-
-  const startIndex = transcribeModelRotationIndex % modelList.length;
-  transcribeModelRotationIndex++;
-
-  const orderedModels = [
-    modelList[startIndex],
-    modelList[(startIndex + 1) % modelList.length],
-    "gemini-3.5-flash",
-  ];
-
   let lastError: any = null;
 
-  for (const model of orderedModels) {
-    const is37or36 = model === "gemini-3.7-flash" || model === "gemini-3.6-flash";
-    const retries = 3;
-    let delay = is37or36 ? 12500 : 3000;
-
-    for (let attempt = 1; attempt <= retries; attempt++) {
+  for (let round = 1; round <= MODEL_ROUNDS; round++) {
+    for (const model of TEXT_MODELS) {
       try {
         if (onLog) {
-          onLog(`🤖 مدل فعال: ${model} | تنظیم صف هوشمند (سهمیه ۵ RPM)...`);
+          onLog(`🤖 دور ${round}/${MODEL_ROUNDS} | مدل: ${model} | ارسال درخواست استخراج زیرنویس و زمان‌بندی...`);
         }
-        console.log(`[TRANSCRIBE] Acquiring RPM slot for ${model}...`);
-        await transcribeRateLimiter.acquire();
-
-        if (onLog) {
-          onLog(`🤖 مدل: ${model} | ارسال درخواست استخراج زیرنویس و زمان‌بندی (تلاش ${attempt}/${retries})...`);
-        }
-        console.log(`[TRANSCRIBE] Attempting transcription with model: ${model} (attempt ${attempt}/${retries})`);
+        console.log(`[TRANSCRIBE] Round ${round}/${MODEL_ROUNDS} - trying model: ${model}`);
         const response = await aiClient.models.generateContent({
           model,
           contents: [audioPart, textPart],
+          config: getTextModelConfig(model),
         });
-        const text = response.text || "";
-        if (text.trim()) {
-          console.log(`[TRANSCRIBE] Successfully received transcription from ${model}`);
-          if (onLog) {
-            onLog(`✅ پاسخ کامل با مدل ${model} دریافت شد (${text.length} کاراکتر SRT).`);
-          }
-          return { text, modelUsed: model };
+
+        const cleaned = stripCodeFences(response.text || "");
+        if (!cleaned) {
+          throw new Error("Empty response received");
         }
+        // Validate: output must really be parseable SRT, otherwise go to the next model
+        const parsed = parseSrt(cleaned);
+        if (parsed.length === 0) {
+          throw new Error("Model output was not valid SRT (no segments parsed)");
+        }
+
+        console.log(`[TRANSCRIBE] Successfully received transcription from ${model}`);
+        if (onLog) {
+          onLog(`✅ پاسخ کامل با مدل ${model} دریافت شد (${parsed.length} دیالوگ).`);
+        }
+        return { text: cleaned, modelUsed: model };
       } catch (error: any) {
         lastError = error;
-        const errStr = error.message || String(error);
-        console.warn(`[TRANSCRIBE] Model ${model} failed on attempt ${attempt}: ${errStr}`);
+        const errStr = error?.message || String(error);
+        console.warn(`[TRANSCRIBE] Model ${model} failed (round ${round}): ${errStr}`);
         if (onLog) {
-          onLog(`⚠️ خطا در ارتباط با ${model} (تلاش ${attempt}): ${errStr.slice(0, 80)}`);
-        }
-        const isQuotaExceeded = errStr.toLowerCase().includes("quota") || 
-                               errStr.includes("RESOURCE_EXHAUSTED") ||
-                               errStr.includes("429") ||
-                               errStr.toLowerCase().includes("limit");
-        if (attempt < retries) {
-          const waitTime = isQuotaExceeded ? (is37or36 ? 15000 : 6000) : delay;
-          console.log(`[TRANSCRIBE] Waiting ${waitTime}ms before retry...`);
-          if (onLog) {
-            onLog(`⏳ وقفه ایمن ${(waitTime / 1000).toFixed(1)} ثانیه جهت رعایت سقف لیمیت و تلاش مجدد...`);
-          }
-          await new Promise((resolve) => setTimeout(resolve, waitTime));
-          delay *= 1.5;
+          onLog(`⚠️ مدل ${model} موفق نشد: ${errStr.slice(0, 80)} ← رفتن به مدل بعدی`);
         }
       }
+    }
+
+    if (round < MODEL_ROUNDS) {
+      const waitTime = ROUND_PAUSE_MS * round;
+      console.log(`[TRANSCRIBE] All models failed in round ${round}. Waiting ${waitTime}ms before next round...`);
+      if (onLog) {
+        onLog(`⏳ هیچ مدلی جواب نداد. ${(waitTime / 1000).toFixed(0)} ثانیه صبر و شروع دور بعد (${round + 1}/${MODEL_ROUNDS}) از اولین مدل...`);
+      }
+      await sleep(waitTime);
     }
   }
 
@@ -540,12 +564,6 @@ async function translateBatchWithVerification(
   const { targetLanguage, toneInstructions, shorteningInstructions, startIndex, onLog, customApiKey } = options;
   const aiClient = getGeminiAiClient(customApiKey);
 
-  // Decide primary model based on dialogue index (0..499 -> gemini-3.5-flash-lite, 500+ -> gemini-3.1-flash-lite)
-  const isAfter500 = startIndex >= 500;
-  const primaryModel = isAfter500 ? "gemini-3.1-flash-lite" : "gemini-3.5-flash-lite";
-  const secondaryModel = isAfter500 ? "gemini-3.5-flash-lite" : "gemini-3.1-flash-lite";
-  const candidateModels = [primaryModel, secondaryModel, "gemini-3.5-flash"];
-
   const rawSrt = batch
     .map((seg, i) => `${i + 1}\n${seg.startTime} --> ${seg.endTime}\n${seg.text}`)
     .join("\n\n");
@@ -561,76 +579,72 @@ Return ONLY the translated raw SRT text. Do not include any explanations, prefac
 Subtitles content:
 ${rawSrt}`;
 
-  const maxBatchRetries = 4;
   let lastError: any = null;
 
-  for (let attempt = 1; attempt <= maxBatchRetries; attempt++) {
-    // Rotate model on retry if needed
-    const modelToUse = candidateModels[(attempt - 1) % candidateModels.length];
-
-    try {
-      // Respect 15 RPM limit across all workers
-      if (onLog) {
-        onLog(`[کارگر ${workerId}] 🤖 مدل: ${modelToUse} | تنظیم صف هوشمند (سهمیه ۱۵ RPM) برای دسته ${batchIndex + 1}/${totalBatches}...`);
-      }
-      console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Worker acquiring 15 RPM slot... (Model: ${modelToUse}, Attempt: ${attempt})`);
-      await translationRateLimiter.acquire();
-
-      if (onLog) {
-        onLog(`[کارگر ${workerId}] 🚀 ارسال دسته ${batchIndex + 1}/${totalBatches} (${batch.length} دیالوگ، شماره‌های ${startIndex + 1} تا ${startIndex + batch.length}) به مدل ${modelToUse} (تلاش ${attempt}/${maxBatchRetries})`);
-      }
-      console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Sending ${batch.length} dialogues (indices ${startIndex + 1}..${startIndex + batch.length}) to ${modelToUse}...`);
-      const response = await aiClient.models.generateContent({
-        model: modelToUse,
-        contents: prompt,
-      });
-
-      let translatedSrtText = (response.text || "").replace(/```srt\s*/g, "").replace(/```\s*$/g, "").trim();
-      if (!translatedSrtText) {
-        throw new Error(`Empty response received from ${modelToUse}`);
-      }
-
-      const parsedSegments = parseSrt(translatedSrtText);
-      console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Received ${parsedSegments.length}/${batch.length} parsed translated segments.`);
-
-      // Verification: Ensure batch is completely translated
-      if (parsedSegments.length === batch.length) {
+  for (let round = 1; round <= MODEL_ROUNDS; round++) {
+    for (const modelToUse of TEXT_MODELS) {
+      try {
+        // Respect 15 RPM limit across all workers
         if (onLog) {
-          onLog(`[کارگر ${workerId}] ✅ دسته ${batchIndex + 1}/${totalBatches} با موفقیت کامل تأیید شد (${parsedSegments.length} دیالوگ ترجمه شده با مدل ${modelToUse}).`);
+          onLog(`[کارگر ${workerId}] 🤖 دور ${round}/${MODEL_ROUNDS} | مدل: ${modelToUse} | تنظیم صف هوشمند (سهمیه ۱۵ RPM) برای دسته ${batchIndex + 1}/${totalBatches}...`);
         }
-        return batch.map((orig, i) => ({
-          ...orig,
-          text: parsedSegments[i]?.text || orig.text,
-        }));
-      } else if (parsedSegments.length > 0 && Math.abs(parsedSegments.length - batch.length) <= 2 && attempt >= 2) {
+        console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Worker acquiring 15 RPM slot... (Model: ${modelToUse}, Round: ${round})`);
+        await translationRateLimiter.acquire();
+
         if (onLog) {
-          onLog(`[کارگر ${workerId}] ⚠️ دسته ${batchIndex + 1}/${totalBatches} با انطباق جزئی تأیید شد (${parsedSegments.length}/${batch.length} دیالوگ).`);
+          onLog(`[کارگر ${workerId}] 🚀 ارسال دسته ${batchIndex + 1}/${totalBatches} (${batch.length} دیالوگ، شماره‌های ${startIndex + 1} تا ${startIndex + batch.length}) به مدل ${modelToUse}`);
         }
-        return batch.map((orig, i) => ({
-          ...orig,
-          text: parsedSegments[i]?.text || orig.text,
-        }));
-      } else {
-        throw new Error(`Batch incomplete: Expected ${batch.length} segments but received ${parsedSegments.length}. Retrying batch...`);
+        console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Sending ${batch.length} dialogues (indices ${startIndex + 1}..${startIndex + batch.length}) to ${modelToUse}...`);
+        const response = await aiClient.models.generateContent({
+          model: modelToUse,
+          contents: prompt,
+          config: getTextModelConfig(modelToUse),
+        });
+
+        const translatedSrtText = stripCodeFences(response.text || "");
+        if (!translatedSrtText) {
+          throw new Error(`Empty response received from ${modelToUse}`);
+        }
+
+        const parsedSegments = parseSrt(translatedSrtText);
+        console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Received ${parsedSegments.length}/${batch.length} parsed translated segments.`);
+
+        // Verification: Ensure batch is completely translated
+        if (parsedSegments.length === batch.length) {
+          if (onLog) {
+            onLog(`[کارگر ${workerId}] ✅ دسته ${batchIndex + 1}/${totalBatches} با موفقیت کامل تأیید شد (${parsedSegments.length} دیالوگ ترجمه شده با مدل ${modelToUse}).`);
+          }
+          return batch.map((orig, i) => ({
+            ...orig,
+            text: parsedSegments[i]?.text || orig.text,
+          }));
+        } else if (parsedSegments.length > 0 && Math.abs(parsedSegments.length - batch.length) <= 2 && round >= 2) {
+          if (onLog) {
+            onLog(`[کارگر ${workerId}] ⚠️ دسته ${batchIndex + 1}/${totalBatches} با انطباق جزئی تأیید شد (${parsedSegments.length}/${batch.length} دیالوگ) با مدل ${modelToUse}.`);
+          }
+          return batch.map((orig, i) => ({
+            ...orig,
+            text: parsedSegments[i]?.text || orig.text,
+          }));
+        } else {
+          throw new Error(`Batch incomplete: Expected ${batch.length} segments but received ${parsedSegments.length}.`);
+        }
+      } catch (err: any) {
+        lastError = err;
+        const errStr = err?.message || String(err);
+        console.warn(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Round ${round} failed on ${modelToUse}: ${errStr}`);
+        if (onLog) {
+          onLog(`[کارگر ${workerId}] ⚠️ خطا در ترجمه دسته ${batchIndex + 1} با ${modelToUse}: ${errStr.slice(0, 80)} ← رفتن به مدل بعدی`);
+        }
       }
-    } catch (err: any) {
-      lastError = err;
-      const errStr = err.message || String(err);
-      console.warn(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Attempt ${attempt} failed on ${modelToUse}: ${errStr}`);
+    }
+
+    if (round < MODEL_ROUNDS) {
+      const waitMs = ROUND_PAUSE_MS * round;
       if (onLog) {
-        onLog(`[کارگر ${workerId}] ⚠️ خطا در ترجمه دسته ${batchIndex + 1} با ${modelToUse}: ${errStr.slice(0, 80)}`);
+        onLog(`[کارگر ${workerId}] ⏳ هیچ مدلی جواب نداد. ${(waitMs / 1000).toFixed(0)} ثانیه صبر و شروع دور بعد (${round + 1}/${MODEL_ROUNDS})...`);
       }
-      const isQuota = errStr.toLowerCase().includes("quota") || 
-                      errStr.includes("RESOURCE_EXHAUSTED") || 
-                      errStr.includes("429");
-      if (attempt < maxBatchRetries) {
-        const waitMs = isQuota ? 6000 : 2500;
-        if (onLog) {
-          onLog(`[کارگر ${workerId}] ⏳ وقفه ${(waitMs / 1000).toFixed(1)} ثانیه و ارسال مجدد به مدل پشتیبان...`);
-        }
-        console.log(`[TRANSLATE BATCH ${batchIndex + 1}/${totalBatches}] Waiting ${waitMs}ms before retrying batch...`);
-        await new Promise((res) => setTimeout(res, waitMs));
-      }
+      await sleep(waitMs);
     }
   }
 
@@ -687,7 +701,7 @@ CRITICAL CONSTRAINT - SMART SHORTENING & DURATION FIT:
     onProgress(
       `شروع ترجمه موازی ${segments.length} دیالوگ...`,
       5,
-      `🌐 آغاز ترجمه: ${segments.length} دیالوگ در قالب ${totalBatches} دسته ۳۰تایی با ۳ کارگر موازی (مدل gemini-3.5-flash-lite تا ۵۰۰ دیالوگ، سپس gemini-3.1-flash-lite)`
+      `🌐 آغاز ترجمه: ${segments.length} دیالوگ در قالب ${totalBatches} دسته ۳۰تایی با ۳ کارگر موازی (اولویت مدل‌ها: ${TEXT_MODELS.join(" ← ")})`
     );
   }
 
@@ -704,15 +718,12 @@ CRITICAL CONSTRAINT - SMART SHORTENING & DURATION FIT:
       const item = batches[idx];
       console.log(`[WORKER ${workerId}] Processing Batch ${item.batchIndex + 1}/${totalBatches} (indices ${item.startIndex + 1}..${item.startIndex + item.batch.length})`);
       
-      const isAfter500 = item.startIndex >= 500;
-      const modelName = isAfter500 ? "gemini-3.1-flash-lite" : "gemini-3.5-flash-lite";
-
       if (onProgress) {
         const pct = Math.round(5 + (completedBatchesCount / totalBatches) * 90);
         onProgress(
           `در حال ترجمه دسته‌های دیالوگ (${completedBatchesCount}/${totalBatches})...`,
           pct,
-          `[کارگر ${workerId}] ⚙️ شروع پردازش دسته ${item.batchIndex + 1}/${totalBatches} با مدل ${modelName} ${isAfter500 ? "(سوییچ بالای ۵۰۰ دیالوگ)" : ""}`
+          `[کارگر ${workerId}] ⚙️ شروع پردازش دسته ${item.batchIndex + 1}/${totalBatches}`
         );
       }
 
@@ -796,11 +807,7 @@ async function generateGeminiContentWithFallback(params: {
   customApiKey?: string;
 }): Promise<any> {
   const aiClient = getGeminiAiClient(params.customApiKey);
-  const modelsToTry = [
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-latest"
-  ];
+  const modelsToTry = [...TEXT_MODELS];
 
   let lastError: any = null;
 
@@ -1215,10 +1222,10 @@ async function runTranscribeBackground(
       }
     }
 
-    // Call Gemini to transcribe using silence-aware 10-minute slicing and alternating 3.7/3.6 models
+    // Call Gemini to transcribe using silence-aware 10-minute slicing and the TEXT_MODELS priority list
     job.message = "مرحله ۲ از ۲: پردازش صوتی و استخراج زمان‌بندی دقیق زیرنویس با هوش مصنوعی...";
     job.progress = 50;
-    addJobLog(job, `🧠 [مرحله ۲/۲] ارسال به مدل‌های هوش مصنوعی (gemini-3.7-flash / gemini-3.6-flash)...`);
+    addJobLog(job, `🧠 [مرحله ۲/۲] ارسال به مدل‌های هوش مصنوعی (${TEXT_MODELS.join(" ← ")})...`);
 
     console.log(`[STAGE: TRANSCRIPTION] Verifying audio file exists at path: ${sourceAudioPath}`);
     if (!fs.existsSync(sourceAudioPath)) {
@@ -2236,17 +2243,19 @@ app.post("/api/save-to-drive", async (req: any, res: any) => {
   }
 });
 
-// Live TTS Helper using gemini-3.1-flash-live-preview
+// Live TTS Helper (model is passed in; see LIVE_TTS_MODELS priority list)
 async function generateSpeechWithLiveAPIInternal(
   text: string,
   voiceName: string,
   outputPath: string,
+  model: string,
   targetLanguage?: string,
   customApiKey?: string
 ): Promise<number> {
   const aiClient = getGeminiAiClient(customApiKey);
   const tempPcmOut = outputPath + ".out.raw";
   const audioChunks: Buffer[] = [];
+  let sessionError: any = null;
 
   let openPromiseResolve!: () => void;
   const openPromise = new Promise<void>((resolve) => { openPromiseResolve = resolve; });
@@ -2263,7 +2272,7 @@ async function generateSpeechWithLiveAPIInternal(
 
   // 1. Establish connection to Gemini Live API
   const session = await aiClient.live.connect({
-    model: 'gemini-3.1-flash-live-preview',
+    model,
     config: {
       responseModalities: ["AUDIO"],
       speechConfig: {
@@ -2294,7 +2303,9 @@ async function generateSpeechWithLiveAPIInternal(
         }
       },
       onerror: (err: any) => {
-        console.error("Live TTS session error:", err);
+        console.error(`Live TTS session error (${model}):`, err);
+        sessionError = err;
+        closePromiseResolve();
       },
       onclose: () => {
         closePromiseResolve();
@@ -2302,21 +2313,25 @@ async function generateSpeechWithLiveAPIInternal(
     }
   });
 
-  await openPromise;
+  try {
+    await withTimeout(openPromise, 20000, `Live API connection (${model})`);
 
-  // 2. Send text to speak
-  session.sendClientContent({
-    turns: [{
-      role: "user",
-      parts: [{ text }]
-    }],
-    turnComplete: true
-  });
+    // 2. Send text to speak
+    session.sendClientContent({
+      turns: [{
+        role: "user",
+        parts: [{ text }]
+      }],
+      turnComplete: true
+    });
 
-  await closePromise;
+    await withTimeout(closePromise, 60000, `Live API response (${model})`);
+  } finally {
+    try { session.close(); } catch (_) {}
+  }
 
   if (audioChunks.length === 0) {
-    throw new Error("No audio chunks returned from Live API for TTS");
+    throw new Error(`No audio chunks returned from ${model}${sessionError ? ": " + (sessionError.message || String(sessionError)) : ""}`);
   }
 
   const combined = Buffer.concat(audioChunks);
@@ -2333,32 +2348,38 @@ async function generateSpeechWithLiveAPIInternal(
   return Math.round(durationSec * 1000);
 }
 
-// Robust Retry Wrapper for Live TTS
+// Priority wrapper for Live TTS: each live model once per round, next model on failure, up to 3 rounds
 async function generateSpeechWithLiveAPI(
   text: string,
   voiceName: string,
   outputPath: string,
   targetLanguage?: string,
-  customApiKey?: string
-): Promise<number> {
-  const attempts = 3;
+  customApiKey?: string,
+  onLog?: (msg: string) => void
+): Promise<{ durationMs: number; modelUsed: string }> {
   let lastError: any = null;
 
-  for (let i = 0; i < attempts; i++) {
-    try {
-      if (i > 0) {
-        console.log(`Retrying speech generation for text "${text.slice(0, 35)}..." (Attempt ${i + 1}/${attempts})...`);
-      }
-      return await generateSpeechWithLiveAPIInternal(text, voiceName, outputPath, targetLanguage, customApiKey);
-    } catch (err: any) {
-      console.warn(`Live API attempt ${i + 1} failed:`, err.message || err);
-      lastError = err;
-      if (i < attempts - 1) {
-        // Exponential backoff
-        await new Promise((resolve) => setTimeout(resolve, 800 * (i + 1)));
+  for (let round = 1; round <= MODEL_ROUNDS; round++) {
+    for (const model of LIVE_TTS_MODELS) {
+      try {
+        console.log(`Generating speech for text "${text.slice(0, 35)}..." with ${model} (round ${round}/${MODEL_ROUNDS})...`);
+        const durationMs = await generateSpeechWithLiveAPIInternal(text, voiceName, outputPath, model, targetLanguage, customApiKey);
+        return { durationMs, modelUsed: model };
+      } catch (err: any) {
+        lastError = err;
+        const errStr = err?.message || String(err);
+        console.warn(`Live API model ${model} failed (round ${round}):`, errStr);
+        if (onLog) {
+          onLog(`⚠️ مدل صوتی ${model} موفق نشد (دور ${round}/${MODEL_ROUNDS}): ${errStr.slice(0, 70)} ← مدل بعدی`);
+        }
       }
     }
+
+    if (round < MODEL_ROUNDS) {
+      await sleep(800 * round);
+    }
   }
+
   throw lastError || new Error("Failed after maximum retries");
 }
 
@@ -2440,21 +2461,22 @@ async function dubBackground(jobId: string, params: any) {
       // Try calling Gemini Live API for high-quality TTS on the subtitle text
       try {
         console.log(`Generating speech for segment ${i + 1}/${n} using Live API...`);
-        addJobLog(job, `[سگمنت ${i + 1}/${n}] 🗣️ تولید صوت هوشمند با مدل gemini-3.1-flash-live-preview (صدای: ${voiceName}) | متن: "${segmentText.slice(0, 30)}..."`);
-        const durationMs = await generateSpeechWithLiveAPI(
+        addJobLog(job, `[سگمنت ${i + 1}/${n}] 🗣️ تولید صوت هوشمند با اولویت ${LIVE_TTS_MODELS.join(" ← ")} (صدای: ${voiceName}) | متن: "${segmentText.slice(0, 30)}..."`);
+        const { durationMs, modelUsed } = await generateSpeechWithLiveAPI(
           segmentText,
           voiceName,
           rawPath,
           targetLanguage,
-          customApiKey
+          customApiKey,
+          (msg) => addJobLog(job, `[سگمنت ${i + 1}/${n}] ${msg}`)
         );
         naturalMs.push(durationMs);
         voiceGenerated = true;
-        addJobLog(job, `[سگمنت ${i + 1}/${n}] ✅ تولید صوت موفق (${(durationMs / 1000).toFixed(2)} ثانیه)`);
+        addJobLog(job, `[سگمنت ${i + 1}/${n}] ✅ تولید صوت موفق با مدل ${modelUsed} (${(durationMs / 1000).toFixed(2)} ثانیه)`);
         console.log(`Segment ${i + 1} dubbed successfully with Live API. Duration: ${durationMs}ms`);
       } catch (err: any) {
         console.warn(`Live API speech generation failed for segment ${i + 1}, falling back to standard TTS...`, err.message || err);
-        addJobLog(job, `[سگمنت ${i + 1}/${n}] ⚠️ عدم دسترسی به Live API، سوییچ به مدل صوتی جایگزین gemini-3.1-flash-tts-preview...`);
+        addJobLog(job, `[سگمنت ${i + 1}/${n}] ⚠️ عدم دسترسی به مدل‌های Live، سوییچ به مدل صوتی جایگزین ${FALLBACK_TTS_MODEL}...`);
       }
 
       // Fallback: use standard gemini-3.1-flash-tts-preview on translated text
@@ -2468,7 +2490,7 @@ async function dubBackground(jobId: string, params: any) {
 
           const fallbackAi = getGeminiAiClient(customApiKey);
           const response = await fallbackAi.models.generateContent({
-            model: "gemini-3.1-flash-tts-preview",
+            model: FALLBACK_TTS_MODEL,
             contents: [{ parts: [{ text: `Say: ${segmentText}` }] }],
             config: {
               systemInstruction: fallbackSystemInstruction,
@@ -2493,7 +2515,7 @@ async function dubBackground(jobId: string, params: any) {
             const durationSec = await getAudioDuration(rawPath);
             naturalMs.push(Math.round(durationSec * 1000));
             voiceGenerated = true;
-            addJobLog(job, `[سگمنت ${i + 1}/${n}] ✅ صوت با موفقیت توسط gemini-3.1-flash-tts-preview ایجاد شد (${durationSec.toFixed(2)} ثانیه)`);
+            addJobLog(job, `[سگمنت ${i + 1}/${n}] ✅ صوت با موفقیت توسط ${FALLBACK_TTS_MODEL} ایجاد شد (${durationSec.toFixed(2)} ثانیه)`);
           } else {
             throw new Error("No audio content returned from TTS service");
           }
